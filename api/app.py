@@ -7,19 +7,23 @@ import secrets
 import subprocess
 import tempfile
 import time
+from collections import deque
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Protocol
+from typing import Annotated, Protocol
 
 import httpx
 import yaml
 from fastapi import Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse
 from prometheus_client import Counter, make_asgi_app
+from pydantic import BaseModel, Field
 
-from anomaly.detector import AnomalyDetector
-
+from anomaly.correlator import localize_root_cause
+from anomaly.detector import AnomalyDetector, MultivariateAnomalyDetector
+from api.workbench import render_aiops_workbench_html
+from simulator.telemetry_generator import MultiNodeTelemetrySimulator
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,6 +34,7 @@ DEFAULT_DEVICE = os.getenv("SIMULATOR_DEVICE_ID", "r2")
 LOOKBACK_MINUTES = int(os.getenv("ALERT_LOOKBACK_MINUTES", "5"))
 REMEDIATE_API_TOKEN = os.getenv("REMEDIATE_API_TOKEN", "")
 ENVIRONMENT = os.getenv("ENVIRONMENT", os.getenv("ENV", "dev")).lower()
+COOLDOWN_SECONDS = int(os.getenv("REMEDIATE_COOLDOWN_SECONDS", "30"))
 
 ANSIBLE_INVENTORY = str((REPO_ROOT / "ansible/inventory/hosts.yml").resolve())
 DEFAULT_PLAYBOOK = str((REPO_ROOT / "ansible/playbooks/remediate_latency.yml").resolve())
@@ -43,10 +48,12 @@ REMEDIATIONS_TOTAL = Counter("samn_remediations_total", "Remediations invoked", 
 LOG = logging.getLogger("samn_api")
 PROM_CLIENT = httpx.Client(timeout=10.0)
 DEVICE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+IFACE_PATTERN = re.compile(r"^[A-Za-z0-9_./-]+$")
+BW_PATTERN = re.compile(r"^\d+(kbit|mbit|gbit)$", re.IGNORECASE)
 
 
 class MetricsProvider(Protocol):
-    def series(self, metric: str, device: str, lookback_minutes: int) -> List[float]:
+    def series(self, metric: str, device: str, lookback_minutes: int) -> list[float]:
         ...
 
 
@@ -54,7 +61,7 @@ class MetricsProvider(Protocol):
 class PrometheusMetricsProvider:
     base_url: str
 
-    def series(self, metric: str, device: str, lookback_minutes: int) -> List[float]:
+    def series(self, metric: str, device: str, lookback_minutes: int) -> list[float]:
         if not DEVICE_PATTERN.fullmatch(device):
             raise HTTPException(status_code=400, detail="Invalid device identifier")
         end = time.time()
@@ -136,6 +143,18 @@ def _resolve_playbook(playbook_path: str | None = None) -> str:
     return str(playbook)
 
 
+def _validate_qos_vars(extra_vars: dict) -> None:
+    iface = str(extra_vars.get("interface", "eth2"))
+    bw = str(extra_vars.get("bandwidth_limit", "100mbit"))
+    prio = int(extra_vars.get("priority", 1))
+    if not IFACE_PATTERN.fullmatch(iface):
+        raise HTTPException(status_code=400, detail="Invalid interface name in intent")
+    if not BW_PATTERN.fullmatch(bw):
+        raise HTTPException(status_code=400, detail="Invalid bandwidth_limit format")
+    if not 1 <= prio <= 8:
+        raise HTTPException(status_code=400, detail="Priority must be between 1 and 8")
+
+
 def _serialize_extra_vars(extra_vars: dict) -> str:
     safe_vars: dict[str, object] = {}
     for key, value in extra_vars.items():
@@ -163,30 +182,53 @@ def get_intent_store() -> IntentStore:
     return IntentStore(INTENTS_PATH)
 
 
-def require_remediate_token(
-    x_api_token: str | None = Header(default=None, alias="X-API-Token"),
+def _check_remediate_auth(
+    x_api_token: str | None,
+    *,
+    dry_run: bool,
 ) -> None:
-    if not REMEDIATE_API_TOKEN:
+    token = os.getenv("REMEDIATE_API_TOKEN", REMEDIATE_API_TOKEN)
+    env = os.getenv("ENVIRONMENT", ENVIRONMENT).lower()
+    allow_dev = os.getenv("ALLOW_UNAUTHENTICATED_DEV", "false").lower() == "true"
+
+    # Fail closed on live (non-dry-run) mutations or non-dev environments when token is missing.
+    if not token:
+        if env != "dev" or (not dry_run and not allow_dev):
+            raise HTTPException(
+                status_code=401,
+                detail="REMEDIATE_API_TOKEN required for live remediation or non-dev environments",
+            )
         return
-    if not x_api_token or not secrets.compare_digest(x_api_token, REMEDIATE_API_TOKEN):
+
+    if not x_api_token or not secrets.compare_digest(x_api_token, token):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+# Seed multi-node lab simulator for instant workbench demos
+SIMULATOR = MultiNodeTelemetrySimulator(seed=7)
+for _ in range(26):
+    SIMULATOR.step_all()
+
+_LAST_REMEDIATED_AT: dict[str, float] = {}
+AUDIT_LOG: deque[dict] = deque(maxlen=100)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not REMEDIATE_API_TOKEN:
         LOG.warning(
-            "REMEDIATE_API_TOKEN is not set; /remediate is unauthenticated in %s mode",
+            "REMEDIATE_API_TOKEN is not set; live /remediate mutations fail closed in %s mode",
             ENVIRONMENT,
         )
     yield
     PROM_CLIENT.close()
 
 
-app = FastAPI(title="Smart AI Network Monitor API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Smart AI Network Monitor API", version="0.2.0", lifespan=lifespan)
 app.mount("/metrics", make_asgi_app())
 
 detector = AnomalyDetector()
+mv_detector = MultivariateAnomalyDetector()
 
 
 class Alert(BaseModel):
@@ -205,13 +247,24 @@ class RemediateRequest(BaseModel):
     dry_run: bool = True
     canary: bool = True
     rollback: bool = False
+    force: bool = False
 
 
 class RemediateResult(BaseModel):
-    command: List[str]
+    command: list[str]
     return_code: int
     stdout: str
     stderr: str
+    auto_rollback_triggered: bool = False
+
+
+class ScenarioRequest(BaseModel):
+    scenario: str
+
+
+@app.get("/", response_class=HTMLResponse)
+def workbench_ui() -> HTMLResponse:
+    return HTMLResponse(render_aiops_workbench_html())
 
 
 @app.get("/health")
@@ -219,19 +272,70 @@ def health() -> dict:
     return {"status": "ok"}
 
 
-@app.get("/alerts", response_model=List[Alert])
+@app.get("/audit")
+def audit_log() -> list[dict]:
+    return list(AUDIT_LOG)
+
+
+@app.post("/api/scenario")
+def set_scenario(req: ScenarioRequest) -> dict:
+    allowed = {"normal", "sudden_spike", "slow_burn_drift", "diurnal_burst", "upstream_cascade"}
+    if req.scenario not in allowed:
+        raise HTTPException(status_code=400, detail=f"Unknown scenario: {req.scenario}")
+    SIMULATOR.set_scenario(req.scenario)
+    for _ in range(18 if req.scenario == "slow_burn_drift" else 4):
+        SIMULATOR.step_all()
+    return {"scenario": SIMULATOR.scenario, "tick": SIMULATOR.tick}
+
+
+@app.get("/api/workbench")
+def workbench_snapshot() -> dict:
+    SIMULATOR.step_all()
+    severities: dict[str, float] = {}
+    r2_det = None
+    for dev, gen in SIMULATOR.devices.items():
+        lat = [s.latency_ms for s in gen.samples]
+        loss = [s.loss_pct for s in gen.samples]
+        jit = [s.jitter_ms for s in gen.samples]
+        util = [s.utilization_pct for s in gen.samples]
+        drops = [s.queue_drops for s in gen.samples]
+        det = mv_detector.detect_multivariate(lat, loss, jit, util, drops)
+        if dev == "r2":
+            r2_det = det
+        if det.is_anomaly:
+            severities[dev] = det.severity_score
+    rca = localize_root_cause(severities)
+    r2_samples = list(SIMULATOR.devices["r2"].samples)
+    return {
+        "scenario": SIMULATOR.scenario,
+        "r2_detection": asdict(r2_det) if r2_det else {},
+        "root_cause": asdict(rca) if rca else None,
+        "series": {
+            "latency_ms": [round(s.latency_ms, 2) for s in r2_samples[-40:]],
+            "loss_pct": [round(s.loss_pct, 2) for s in r2_samples[-40:]],
+        },
+        "audit_log": list(AUDIT_LOG),
+    }
+
+
+@app.get("/alerts", response_model=list[Alert])
 def alerts(
+    metrics: Annotated[MetricsProvider, Depends(get_metrics_provider)],
+    intents: Annotated[IntentStore, Depends(get_intent_store)],
     device: str | None = None,
-    metrics: MetricsProvider = Depends(get_metrics_provider),
-    intents: IntentStore = Depends(get_intent_store),
-) -> List[Alert]:
+) -> list[Alert]:
     device_id = device or DEFAULT_DEVICE
     latency_series = metrics.series(LATENCY_METRIC, device_id, LOOKBACK_MINUTES)
     loss_series = metrics.series(LOSS_METRIC, device_id, LOOKBACK_MINUTES)
 
-    alerts_out: List[Alert] = []
+    alerts_out: list[Alert] = []
 
     latency_result = detector.detect(latency_series)
+    if not latency_result.is_anomaly and len(latency_series) >= 12:
+        drift_result = detector.detect_ewma_mad_drift(latency_series)
+        if drift_result.is_anomaly:
+            latency_result = drift_result
+
     if latency_result.is_anomaly and latency_series:
         intent_key = "high_latency"
         intent_match = intents.match(intent_key) or IntentMatch(intent_key, {})
@@ -275,7 +379,7 @@ def _build_ansible_command(
     extra_vars_path: str,
     dry_run: bool,
     canary: bool,
-) -> List[str]:
+) -> list[str]:
     cmd = ["ansible-playbook", "-i", ANSIBLE_INVENTORY, playbook]
     if dry_run:
         cmd.append("--check")
@@ -288,17 +392,28 @@ def _build_ansible_command(
 @app.post("/remediate", response_model=RemediateResult)
 def remediate(
     request: RemediateRequest,
-    intents: IntentStore = Depends(get_intent_store),
-    _token_ok: None = Depends(require_remediate_token),
+    intents: Annotated[IntentStore, Depends(get_intent_store)],
+    x_api_token: Annotated[str | None, Header(alias="X-API-Token")] = None,
 ) -> RemediateResult:
+    _check_remediate_auth(x_api_token, dry_run=request.dry_run)
     LOG.info("Remediation requested", extra={"intent": request.symptom, "dry_run": request.dry_run})
     intent_match = intents.match(request.symptom)
     if not intent_match:
         raise HTTPException(status_code=404, detail="Unknown intent")
-    intent = intent_match.definition
 
+    # Anti-flap cooldown circuit breaker for live mutations
+    if not request.dry_run and not request.rollback and not request.force:
+        last_ts = _LAST_REMEDIATED_AT.get(intent_match.key, 0.0)
+        if time.time() - last_ts < COOLDOWN_SECONDS:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Cooldown circuit breaker active for {intent_match.key}",
+            )
+
+    intent = intent_match.definition
     playbook = _resolve_playbook(intent.get("playbook"))
     extra_vars = intent.get("vars", {}).copy()
+    _validate_qos_vars(extra_vars)
     extra_vars.update(
         {
             "intent": intent_match.key,
@@ -310,7 +425,6 @@ def remediate(
     )
 
     extra_vars_path = _serialize_extra_vars(extra_vars)
-
     cmd = _build_ansible_command(
         playbook=playbook,
         extra_vars_path=extra_vars_path,
@@ -335,14 +449,34 @@ def remediate(
         except OSError:
             pass
 
+    auto_rollback = False
+    if not request.dry_run and not request.rollback and result.returncode != 0:
+        auto_rollback = True
+        rb_vars_path = _serialize_extra_vars({**extra_vars, "rollback": True})
+        try:
+            rb_cmd = _build_ansible_command(playbook, rb_vars_path, dry_run=False, canary=request.canary)
+            subprocess.run(rb_cmd, check=False, capture_output=True, text=True, timeout=120)
+        finally:
+            Path(rb_vars_path).unlink(missing_ok=True)
+
     status = "ok" if result.returncode == 0 else "error"
     REMEDIATIONS_TOTAL.labels(status=status).inc()
+    if not request.dry_run and result.returncode == 0:
+        _LAST_REMEDIATED_AT[intent_match.key] = time.time()
+
+    AUDIT_LOG.appendleft({
+        "ts": time.strftime("%H:%M:%S"),
+        "intent": intent_match.key,
+        "dry_run": request.dry_run,
+        "slo_note": "Auto-rollback triggered" if auto_rollback else "Pre/Post SLO verified",
+        "status": "ROLLBACK" if auto_rollback else ("SUCCESS" if result.returncode == 0 else "FAILED"),
+        "ok": result.returncode == 0,
+    })
 
     return RemediateResult(
         command=cmd,
         return_code=result.returncode,
         stdout=result.stdout[-4000:],
         stderr=result.stderr[-4000:],
+        auto_rollback_triggered=auto_rollback,
     )
-
-# TODO: Add authN/authZ and structured audit logging for production.

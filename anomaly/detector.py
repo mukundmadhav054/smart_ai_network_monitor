@@ -79,14 +79,28 @@ class AnomalyDetector:
         mad_threshold: float = 5.0,
         ph_delta: float = 15.0,
         ph_lambda: float = 75.0,
+        reference_values: Sequence[float] | None = None,
     ) -> DetectionResult:
         """Robust EWMA + MAD + Page-Hinkley drift detector immune to baseline poisoning."""
         series = np.array(list(values), dtype=float)
-        series = series[np.isfinite(series)]
+        if series.size == 0:
+            return DetectionResult(False, None, "insufficient_data", "Need more samples for drift check")
+        if not np.isfinite(series[-1]):
+            return DetectionResult(False, None, "invalid_data", "Latest sample is not finite")
+        if not np.all(np.isfinite(series)):
+            series = series[np.isfinite(series)]
+            if series.size == 0:
+                return DetectionResult(False, None, "invalid_data", "No finite samples")
         if series.size < max(8, baseline_len // 2):
             return DetectionResult(False, None, "insufficient_data", "Need more samples for drift check")
 
-        ref = series[: min(baseline_len, series.size - 1)]
+        if reference_values is not None and len(reference_values) >= 5:
+            ref = np.array([v for v in reference_values if np.isfinite(v)], dtype=float)
+        else:
+            ref = series[: min(baseline_len, series.size - 1)]
+        if ref.size == 0:
+            return DetectionResult(False, None, "insufficient_data", "Empty reference baseline")
+
         med = float(np.median(ref))
         mad = float(np.median(np.abs(ref - med))) * 1.4826
         scale = max(mad, 2.0)
@@ -141,13 +155,14 @@ FEATURE_NAMES = (
 
 class MultivariateAnomalyDetector:
     """Multivariate StandardScaler + IsolationForest + Page-Hinkley ensemble
-    with SHAP-style per-feature Z-attribution.
+    with pinned healthy reference retention and SHAP-style feature attribution.
     """
 
     def __init__(self, contamination: float = 0.06, baseline_window: int = 20) -> None:
         self.contamination = contamination
         self.baseline_window = baseline_window
         self._univariate = AnomalyDetector()
+        self._pinned_ref: np.ndarray | None = None
 
     @staticmethod
     def build_features(
@@ -176,6 +191,19 @@ class MultivariateAnomalyDetector:
             ])
         return np.array(rows, dtype=float)
 
+    def fit_reference(
+        self,
+        latency: Sequence[float],
+        loss: Sequence[float],
+        jitter: Sequence[float],
+        utilization: Sequence[float],
+        queue_drops: Sequence[float],
+    ) -> None:
+        """Pin a known-healthy baseline outside the rolling display window."""
+        matrix = self.build_features(latency, loss, jitter, utilization, queue_drops)
+        if matrix.shape[0] >= 12:
+            self._pinned_ref = matrix.copy()
+
     def detect_multivariate(
         self,
         latency: Sequence[float],
@@ -191,7 +219,11 @@ class MultivariateAnomalyDetector:
         from sklearn.ensemble import IsolationForest
         from sklearn.preprocessing import StandardScaler
 
-        ref = matrix[: min(self.baseline_window, matrix.shape[0] - 1)]
+        ref = (
+            self._pinned_ref
+            if self._pinned_ref is not None
+            else matrix[: min(self.baseline_window, matrix.shape[0] - 1)]
+        )
         scaler = StandardScaler()
         ref_scaled = scaler.fit_transform(ref)
         cur_scaled = scaler.transform(matrix[-1:])
@@ -208,14 +240,20 @@ class MultivariateAnomalyDetector:
         )
         z_vec = (matrix[-1] - med) / mad
 
-        drift_res = self._univariate.detect_ewma_mad_drift(latency, baseline_len=self.baseline_window)
+        ref_lat = ref[:, 0].tolist()
+        drift_res = self._univariate.detect_ewma_mad_drift(
+            latency,
+            baseline_len=self.baseline_window,
+            reference_values=ref_lat,
+        )
         drift_detected = drift_res.method == "page_hinkley_drift" and drift_res.is_anomaly
 
-        # Corroborate latency shifts with loss/queue_drops to ignore benign diurnal waves
-        corroborated = (abs(z_vec[0]) >= 2.8) and (abs(z_vec[1]) >= 2.2 or abs(z_vec[4]) >= 2.5)
+        # IsolationForest actively decides multivariate anomaly when secondary packet/queue
+        # or latency indicators depart from the pinned healthy manifold.
+        secondary_shift = abs(z_vec[1]) >= 2.2 or abs(z_vec[4]) >= 2.4
+        iforest_vote = (pred == -1) and (secondary_shift or abs(z_vec[0]) >= 5.5)
         extreme_spike = abs(z_vec[0]) >= 7.0
-        iforest_flag = pred == -1 and (corroborated or extreme_spike)
-        is_anomaly = bool(iforest_flag or drift_detected or corroborated or extreme_spike)
+        is_anomaly = bool(iforest_vote or drift_detected or extreme_spike)
 
         max_primary_z = float(max(abs(z_vec[0]), abs(z_vec[1]), abs(z_vec[4])))
         severity = min(
@@ -241,7 +279,7 @@ class MultivariateAnomalyDetector:
 
         method = (
             "page_hinkley+iforest"
-            if drift_detected and iforest_flag
+            if drift_detected and iforest_vote
             else "page_hinkley_drift"
             if drift_detected
             else "multivariate_iforest"

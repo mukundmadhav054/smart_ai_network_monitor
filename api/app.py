@@ -6,6 +6,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -191,7 +192,6 @@ def _check_remediate_auth(
     env = os.getenv("ENVIRONMENT", ENVIRONMENT).lower()
     allow_dev = os.getenv("ALLOW_UNAUTHENTICATED_DEV", "false").lower() == "true"
 
-    # Fail closed on live (non-dry-run) mutations or non-dev environments when token is missing.
     if not token:
         if env != "dev" or (not dry_run and not allow_dev):
             raise HTTPException(
@@ -204,11 +204,27 @@ def _check_remediate_auth(
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
-# Seed multi-node lab simulator for instant workbench demos
 SIMULATOR = MultiNodeTelemetrySimulator(seed=7)
+SIM_LOCK = threading.Lock()
 for _ in range(26):
     SIMULATOR.step_all()
 
+detector = AnomalyDetector()
+MV_DETECTORS: dict[str, MultivariateAnomalyDetector] = {}
+for _dev, _gen in SIMULATOR.devices.items():
+    _mv = MultivariateAnomalyDetector()
+    _samples = list(_gen.samples)
+    _mv.fit_reference(
+        [s.latency_ms for s in _samples],
+        [s.loss_pct for s in _samples],
+        [s.jitter_ms for s in _samples],
+        [s.utilization_pct for s in _samples],
+        [s.queue_drops for s in _samples],
+    )
+    MV_DETECTORS[_dev] = _mv
+
+REMEDIATE_LOCK = threading.Lock()
+_IN_FLIGHT_INTENTS: set[str] = set()
 _LAST_REMEDIATED_AT: dict[str, float] = {}
 AUDIT_LOG: deque[dict] = deque(maxlen=100)
 
@@ -226,9 +242,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Smart AI Network Monitor API", version="0.2.0", lifespan=lifespan)
 app.mount("/metrics", make_asgi_app())
-
-detector = AnomalyDetector()
-mv_detector = MultivariateAnomalyDetector()
 
 
 class Alert(BaseModel):
@@ -282,32 +295,40 @@ def set_scenario(req: ScenarioRequest) -> dict:
     allowed = {"normal", "sudden_spike", "slow_burn_drift", "diurnal_burst", "upstream_cascade"}
     if req.scenario not in allowed:
         raise HTTPException(status_code=400, detail=f"Unknown scenario: {req.scenario}")
-    SIMULATOR.set_scenario(req.scenario)
-    for _ in range(18 if req.scenario == "slow_burn_drift" else 4):
-        SIMULATOR.step_all()
-    return {"scenario": SIMULATOR.scenario, "tick": SIMULATOR.tick}
+    with SIM_LOCK:
+        SIMULATOR.set_scenario(req.scenario)
+        steps = 18 if req.scenario == "slow_burn_drift" else 4
+        for _ in range(steps):
+            SIMULATOR.step_all()
+        return {"scenario": SIMULATOR.scenario, "tick": SIMULATOR.tick}
 
 
 @app.get("/api/workbench")
 def workbench_snapshot() -> dict:
-    SIMULATOR.step_all()
+    with SIM_LOCK:
+        SIMULATOR.step_all()
+        scenario = SIMULATOR.scenario
+        snapshot = {dev: list(gen.samples) for dev, gen in SIMULATOR.devices.items()}
+
     severities: dict[str, float] = {}
     r2_det = None
-    for dev, gen in SIMULATOR.devices.items():
-        lat = [s.latency_ms for s in gen.samples]
-        loss = [s.loss_pct for s in gen.samples]
-        jit = [s.jitter_ms for s in gen.samples]
-        util = [s.utilization_pct for s in gen.samples]
-        drops = [s.queue_drops for s in gen.samples]
-        det = mv_detector.detect_multivariate(lat, loss, jit, util, drops)
+    for dev, samples in snapshot.items():
+        det = MV_DETECTORS[dev].detect_multivariate(
+            [s.latency_ms for s in samples],
+            [s.loss_pct for s in samples],
+            [s.jitter_ms for s in samples],
+            [s.utilization_pct for s in samples],
+            [s.queue_drops for s in samples],
+        )
         if dev == "r2":
             r2_det = det
         if det.is_anomaly:
             severities[dev] = det.severity_score
+
     rca = localize_root_cause(severities)
-    r2_samples = list(SIMULATOR.devices["r2"].samples)
+    r2_samples = snapshot["r2"]
     return {
-        "scenario": SIMULATOR.scenario,
+        "scenario": scenario,
         "r2_detection": asdict(r2_det) if r2_det else {},
         "root_cause": asdict(rca) if rca else None,
         "series": {
@@ -331,7 +352,7 @@ def alerts(
     alerts_out: list[Alert] = []
 
     latency_result = detector.detect(latency_series)
-    if not latency_result.is_anomaly and len(latency_series) >= 12:
+    if not latency_result.is_anomaly and latency_result.method != "invalid_data" and len(latency_series) >= 12:
         drift_result = detector.detect_ewma_mad_drift(latency_series)
         if drift_result.is_anomaly:
             latency_result = drift_result
@@ -401,82 +422,111 @@ def remediate(
     if not intent_match:
         raise HTTPException(status_code=404, detail="Unknown intent")
 
-    # Anti-flap cooldown circuit breaker for live mutations
-    if not request.dry_run and not request.rollback and not request.force:
-        last_ts = _LAST_REMEDIATED_AT.get(intent_match.key, 0.0)
-        if time.time() - last_ts < COOLDOWN_SECONDS:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Cooldown circuit breaker active for {intent_match.key}",
-            )
-
-    intent = intent_match.definition
-    playbook = _resolve_playbook(intent.get("playbook"))
-    extra_vars = intent.get("vars", {}).copy()
-    _validate_qos_vars(extra_vars)
-    extra_vars.update(
-        {
-            "intent": intent_match.key,
-            "severity": intent_match.severity,
-            "dry_run": request.dry_run,
-            "canary": request.canary,
-            "rollback": request.rollback,
-        }
-    )
-
-    extra_vars_path = _serialize_extra_vars(extra_vars)
-    cmd = _build_ansible_command(
-        playbook=playbook,
-        extra_vars_path=extra_vars_path,
-        dry_run=request.dry_run,
-        canary=request.canary,
-    )
+    admit_live = not request.dry_run and not request.rollback
+    if admit_live:
+        with REMEDIATE_LOCK:
+            if intent_match.key in _IN_FLIGHT_INTENTS:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Remediation already in flight for {intent_match.key}",
+                )
+            if not request.force:
+                last_ts = _LAST_REMEDIATED_AT.get(intent_match.key, 0.0)
+                if time.time() - last_ts < COOLDOWN_SECONDS:
+                    raise HTTPException(
+                        status_code=429,
+                        detail=f"Cooldown circuit breaker active for {intent_match.key}",
+                    )
+            _IN_FLIGHT_INTENTS.add(intent_match.key)
 
     try:
-        result = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120,
+        intent = intent_match.definition
+        playbook = _resolve_playbook(intent.get("playbook"))
+        extra_vars = intent.get("vars", {}).copy()
+        _validate_qos_vars(extra_vars)
+        extra_vars.update(
+            {
+                "intent": intent_match.key,
+                "severity": intent_match.severity,
+                "dry_run": request.dry_run,
+                "canary": request.canary,
+                "rollback": request.rollback,
+            }
         )
-    except subprocess.TimeoutExpired as exc:
-        REMEDIATIONS_TOTAL.labels(status="timeout").inc()
-        raise HTTPException(status_code=504, detail="Remediation timed out") from exc
-    finally:
-        try:
-            Path(extra_vars_path).unlink(missing_ok=True)
-        except OSError:
-            pass
 
-    auto_rollback = False
-    if not request.dry_run and not request.rollback and result.returncode != 0:
-        auto_rollback = True
-        rb_vars_path = _serialize_extra_vars({**extra_vars, "rollback": True})
+        extra_vars_path = _serialize_extra_vars(extra_vars)
+        cmd = _build_ansible_command(
+            playbook=playbook,
+            extra_vars_path=extra_vars_path,
+            dry_run=request.dry_run,
+            canary=request.canary,
+        )
+
         try:
-            rb_cmd = _build_ansible_command(playbook, rb_vars_path, dry_run=False, canary=request.canary)
-            subprocess.run(rb_cmd, check=False, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            REMEDIATIONS_TOTAL.labels(status="timeout").inc()
+            raise HTTPException(status_code=504, detail="Remediation timed out") from exc
         finally:
-            Path(rb_vars_path).unlink(missing_ok=True)
+            try:
+                Path(extra_vars_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    status = "ok" if result.returncode == 0 else "error"
-    REMEDIATIONS_TOTAL.labels(status=status).inc()
-    if not request.dry_run and result.returncode == 0:
-        _LAST_REMEDIATED_AT[intent_match.key] = time.time()
+        auto_rollback = False
+        rollback_note = ""
+        if admit_live and result.returncode != 0:
+            auto_rollback = True
+            rb_vars_path = _serialize_extra_vars({**extra_vars, "rollback": True})
+            try:
+                rb_cmd = _build_ansible_command(playbook, rb_vars_path, dry_run=False, canary=request.canary)
+                rb_res = subprocess.run(rb_cmd, check=False, capture_output=True, text=True, timeout=120)
+                rollback_note = (
+                    "Auto-rollback succeeded" if rb_res.returncode == 0 else f"Auto-rollback failed (rc={rb_res.returncode})"
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                rollback_note = f"Auto-rollback errored ({type(exc).__name__})"
+            finally:
+                Path(rb_vars_path).unlink(missing_ok=True)
 
-    AUDIT_LOG.appendleft({
-        "ts": time.strftime("%H:%M:%S"),
-        "intent": intent_match.key,
-        "dry_run": request.dry_run,
-        "slo_note": "Auto-rollback triggered" if auto_rollback else "Pre/Post SLO verified",
-        "status": "ROLLBACK" if auto_rollback else ("SUCCESS" if result.returncode == 0 else "FAILED"),
-        "ok": result.returncode == 0,
-    })
+        status = "ok" if result.returncode == 0 else "error"
+        REMEDIATIONS_TOTAL.labels(status=status).inc()
+        if admit_live and result.returncode == 0:
+            with REMEDIATE_LOCK:
+                _LAST_REMEDIATED_AT[intent_match.key] = time.time()
 
-    return RemediateResult(
-        command=cmd,
-        return_code=result.returncode,
-        stdout=result.stdout[-4000:],
-        stderr=result.stderr[-4000:],
-        auto_rollback_triggered=auto_rollback,
-    )
+        if auto_rollback:
+            slo_note = rollback_note
+        elif request.dry_run:
+            slo_note = "Dry-run check-mode only (SLO not measured)"
+        elif request.rollback:
+            slo_note = "Manual rollback executed (SLO not measured)"
+        else:
+            slo_note = "Config applied (SLO check not run)"
+
+        AUDIT_LOG.appendleft({
+            "ts": time.strftime("%H:%M:%S"),
+            "intent": intent_match.key,
+            "dry_run": request.dry_run,
+            "slo_note": slo_note,
+            "status": "ROLLBACK" if auto_rollback else ("SUCCESS" if result.returncode == 0 else "FAILED"),
+            "ok": result.returncode == 0,
+        })
+
+        return RemediateResult(
+            command=cmd,
+            return_code=result.returncode,
+            stdout=result.stdout[-4000:],
+            stderr=result.stderr[-4000:],
+            auto_rollback_triggered=auto_rollback,
+        )
+    finally:
+        if admit_live:
+            with REMEDIATE_LOCK:
+                _IN_FLIGHT_INTENTS.discard(intent_match.key)

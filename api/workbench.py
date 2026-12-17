@@ -22,11 +22,11 @@ def render_aiops_workbench_html() -> str:
     .pill.info { color:#38bdf8; border-color:rgba(56,189,248,.35); background:rgba(56,189,248,.12); }
     .grid-top { display:grid; grid-template-columns:1fr 1.15fr; gap:14px; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
-    .card h2 { margin:0; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+    .card h2 { margin:0; font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
     .btn { cursor:pointer; border:1px solid var(--border); background:#1e293b; color:var(--text); border-radius:8px; padding:6px 11px; font-size:11px; font-weight:600; }
     .btn:hover { background:#334155; }
-    .btn.active { border-color:#38bdf8; background:rgba(56,189,248,.16); color:#38bdf8; }
     .btn.amber { background:#d97706; border-color:#f59e0b; color:#fff; }
+    input.tok { border:1px solid var(--border); background:#020617; color:var(--text); border-radius:8px; padding:5px 10px; font-size:11px; width:170px; }
     .shap-row { display:flex; align-items:center; gap:10px; font-size:12px; font-family:ui-monospace,monospace; }
     .shap-bar-bg { flex:1; height:8px; background:#020617; border-radius:999px; overflow:hidden; border:1px solid var(--border); }
     .grid-bot { display:grid; grid-template-columns:300px 1fr; gap:14px; align-items:start; }
@@ -87,23 +87,25 @@ def render_aiops_workbench_html() -> str:
     <section class="card">
       <h2>
         <span>Closed-Loop Intent &amp; Safe Ansible Remediation</span>
-        <span style="display:flex;gap:8px;align-items:center;">
+        <span style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span class="pill info">Canary: r2</span>
-          <span class="pill ok">Dry-Run Verified</span>
+          <span id="verifyPill" class="pill">Dry-Run: Not Run</span>
+          <input id="apiTokenInput" class="tok" type="password" placeholder="X-API-Token (optional)" aria-label="Remediation API Token" />
           <button class="btn amber" onclick="triggerDryRun()">Run Dry-Run Remediation</button>
         </span>
       </h2>
+      <div id="remStatusMsg" style="font-size:12px;color:var(--muted);">No remediation executed yet.</div>
       <div class="grid-bot">
         <div style="border:1px solid var(--border);background:#020617;border-radius:10px;padding:12px;">
-          <div style="font-size:11px;color:var(--muted);text-transform:uppercase;">Pre / Post SLO Mitigation</div>
-          <div id="sloCompare" style="font-size:24px;font-weight:700;margin:8px 0;">
-            <span style="color:#f87171;">162ms</span> → <span style="color:#34d399;">38ms</span>
+          <div style="font-size:11px;color:var(--muted);text-transform:uppercase;">Observed Latency / Verification</div>
+          <div id="sloCompare" style="font-size:20px;font-weight:700;margin:8px 0;color:#94a3b8;">
+            Not measured
           </div>
-          <div style="font-size:11px;color:var(--muted);">SLO Target: &lt;50ms · Auto-Rollback Armed</div>
+          <div id="sloNote" style="font-size:11px;color:var(--muted);">Run remediation and post-check to record SLO delta.</div>
         </div>
         <div style="overflow:auto;max-height:190px;">
           <table>
-            <thead><tr><th>Time</th><th>Intent</th><th>Mode</th><th>SLO Check</th><th>Status</th></tr></thead>
+            <thead><tr><th>Time</th><th>Intent</th><th>Mode</th><th>Verification Note</th><th>Status</th></tr></thead>
             <tbody id="auditRows"></tbody>
           </table>
         </div>
@@ -142,7 +144,6 @@ def render_aiops_workbench_html() -> str:
           document.getElementById('n-r1').setAttribute('stroke', '#38bdf8');
         }
 
-        // Plot latency & loss series
         const lats = d.series.latency_ms.slice(-40);
         const loss = d.series.loss_pct.slice(-40);
         const maxLat = Math.max(100, ...lats);
@@ -151,6 +152,12 @@ def render_aiops_workbench_html() -> str:
         document.getElementById('chartSvg').innerHTML =
           '<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="' + pLat + '"/>' +
           '<polyline fill="none" stroke="#f59e0b" stroke-width="1.8" points="' + pLoss + '"/>';
+
+        const curLat = lats.length ? lats[lats.length - 1] : null;
+        if (curLat !== null) {
+          document.getElementById('sloCompare').textContent = 'Current r2: ' + curLat.toFixed(1) + ' ms';
+          document.getElementById('sloCompare').style.color = curLat > 80 ? '#f87171' : '#34d399';
+        }
 
         document.getElementById('shapBars').innerHTML = (ml.attributions || []).map(a => {
           const pct = Math.min(100, Math.round(a.importance * 100));
@@ -178,11 +185,27 @@ def render_aiops_workbench_html() -> str:
     }
 
     async function triggerDryRun() {
-      await fetch('/remediate', {
+      const token = document.getElementById('apiTokenInput').value.trim();
+      const headers = { 'content-type': 'application/json' };
+      if (token) headers['X-API-Token'] = token;
+      const res = await fetch('/remediate', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({ symptom: 'high_latency', dry_run: true, canary: true })
       });
+      const pill = document.getElementById('verifyPill');
+      const msg = document.getElementById('remStatusMsg');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: 'HTTP ' + res.status }));
+        pill.textContent = 'Dry-Run: Error ' + res.status;
+        pill.className = 'pill bad';
+        msg.textContent = 'Remediation rejected (' + res.status + '): ' + (err.detail || res.statusText);
+        return;
+      }
+      const data = await res.json();
+      pill.textContent = data.return_code === 0 ? 'Dry-Run: RC 0' : 'Dry-Run: RC ' + data.return_code;
+      pill.className = 'pill ' + (data.return_code === 0 ? 'ok' : 'bad');
+      msg.textContent = 'Executed: ' + (data.command || []).join(' ') + ' (rc=' + data.return_code + ')';
       refresh();
     }
 

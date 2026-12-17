@@ -1,4 +1,4 @@
-"""Quantitative ML evaluation harness: Precision, Recall, F1, Diurnal FPR, MTTD."""
+"""Quantitative ML evaluation harness with consistent online prefix boundaries."""
 from __future__ import annotations
 
 import json
@@ -18,14 +18,13 @@ class ScenarioSample:
     jitter: list[float]
     util: list[float]
     drops: list[float]
-    onset_idx: int | None
+    eval_start_idx: int
 
 
 def build_labeled_windows() -> list[ScenarioSample]:
     cases: list[ScenarioSample] = []
-    # 10 normal + 10 diurnal benign windows (negative class)
     for seed in range(10):
-        g = TelemetryGenerator(device="r2", seed=100 + seed)
+        g = TelemetryGenerator(device="r2", seed=100 + seed, emit_prometheus=False)
         for _ in range(36):
             g.step(incident=False)
         cases.append(
@@ -37,11 +36,11 @@ def build_labeled_windows() -> list[ScenarioSample]:
                 [s.jitter_ms for s in g.samples],
                 [s.utilization_pct for s in g.samples],
                 [s.queue_drops for s in g.samples],
-                None,
+                20,
             )
         )
     for seed in range(10):
-        g = TelemetryGenerator(device="r2", seed=200 + seed)
+        g = TelemetryGenerator(device="r2", seed=200 + seed, emit_prometheus=False)
         for _ in range(36):
             g.step(incident=False, diurnal_wave=True)
         cases.append(
@@ -53,12 +52,11 @@ def build_labeled_windows() -> list[ScenarioSample]:
                 [s.jitter_ms for s in g.samples],
                 [s.utilization_pct for s in g.samples],
                 [s.queue_drops for s in g.samples],
-                None,
+                20,
             )
         )
-    # 10 sudden spikes + 10 slow-burn drift windows (positive class)
     for seed in range(10):
-        g = TelemetryGenerator(device="r2", seed=300 + seed)
+        g = TelemetryGenerator(device="r2", seed=300 + seed, emit_prometheus=False)
         for _ in range(30):
             g.step(incident=False)
         for _ in range(6):
@@ -76,7 +74,7 @@ def build_labeled_windows() -> list[ScenarioSample]:
             )
         )
     for seed in range(10):
-        g = TelemetryGenerator(device="r2", seed=400 + seed)
+        g = TelemetryGenerator(device="r2", seed=400 + seed, emit_prometheus=False)
         for _ in range(22):
             g.step(incident=False)
         for k in range(1, 15):
@@ -96,29 +94,30 @@ def build_labeled_windows() -> list[ScenarioSample]:
     return cases
 
 
-def score_model(cases: list[ScenarioSample], predict_fn: Callable[[ScenarioSample, int], bool]) -> dict:
+def score_model_online(cases: list[ScenarioSample], predict_fn: Callable[[ScenarioSample, int], bool]) -> dict:
+    """Evaluate online detection consistently: any alert in [eval_start_idx+1 .. N] counts."""
     tp = fp = fn = tn = 0
     diurnal_fp = 0
     mttd_ticks: list[int] = []
     for c in cases:
-        pred = predict_fn(c, len(c.latency))
+        first_alert_tick: int | None = None
+        for t in range(c.eval_start_idx + 1, len(c.latency) + 1):
+            if predict_fn(c, t):
+                first_alert_tick = t - c.eval_start_idx
+                break
+        detected = first_alert_tick is not None
         if c.is_fault:
-            if pred:
+            if detected:
                 tp += 1
-                if c.onset_idx is not None:
-                    for t in range(c.onset_idx + 1, len(c.latency) + 1):
-                        if predict_fn(c, t):
-                            mttd_ticks.append(t - c.onset_idx)
-                            break
+                mttd_ticks.append(first_alert_tick)
             else:
                 fn += 1
+        elif detected:
+            fp += 1
+            if c.name.startswith("diurnal_"):
+                diurnal_fp += 1
         else:
-            if pred:
-                fp += 1
-                if c.name.startswith("diurnal_"):
-                    diurnal_fp += 1
-            else:
-                tn += 1
+            tn += 1
     prec = tp / max(1, tp + fp)
     rec = tp / max(1, tp + fn)
     f1 = (2 * prec * rec) / max(1e-9, prec + rec)
@@ -140,8 +139,8 @@ def main() -> None:
     legacy = AnomalyDetector(window=10, z_threshold=3.0)
     ensemble = MultivariateAnomalyDetector(contamination=0.06, baseline_window=20)
 
-    legacy_scores = score_model(cases, lambda c, n: legacy.detect(c.latency[:n]).is_anomaly)
-    ensemble_scores = score_model(
+    legacy_scores = score_model_online(cases, lambda c, n: legacy.detect(c.latency[:n]).is_anomaly)
+    ensemble_scores = score_model_online(
         cases,
         lambda c, n: ensemble.detect_multivariate(
             c.latency[:n], c.loss[:n], c.jitter[:n], c.util[:n], c.drops[:n]

@@ -1,28 +1,62 @@
+import subprocess
+import threading
+
 from fastapi.testclient import TestClient
 
 import api.app as api_app
 from anomaly.correlator import localize_root_cause
 from anomaly.detector import AnomalyDetector, MultivariateAnomalyDetector
-from api.app import app
+from api.app import app, get_metrics_provider
 from simulator.telemetry_generator import MultiNodeTelemetrySimulator
 
 
-def test_page_hinkley_catches_slow_burn_drift() -> None:
+def test_page_hinkley_catches_slow_burn_drift_and_rejects_nan() -> None:
     det = AnomalyDetector()
     series = [40.0 + (i % 2) for i in range(25)] + [40.0 + k * 7.5 for k in range(1, 16)]
-    # Legacy 10-point rolling z-score gets poisoned by steady ramp; drift detector catches it.
     res = det.detect_ewma_mad_drift(series)
     assert res.is_anomaly is True
     assert res.method == "page_hinkley_drift"
 
+    nan_tail = series + [float("nan")]
+    bad = det.detect_ewma_mad_drift(nan_tail)
+    assert bad.is_anomaly is False
+    assert bad.method == "invalid_data"
 
-def test_multivariate_ensemble_rejects_diurnal_and_attributes_spike() -> None:
+
+def test_alerts_rejects_nan_tail_without_500() -> None:
+    class NaNProvider:
+        def series(self, metric: str, device: str, lookback_minutes: int) -> list[float]:
+            if metric == "network_latency_ms":
+                return [40.0] * 20 + [40.0 + 7.5 * k for k in range(1, 11)] + [float("nan")]
+            return [0.2] * 31
+
+    app.dependency_overrides[get_metrics_provider] = lambda: NaNProvider()
+    try:
+        client = TestClient(app)
+        resp = client.get("/alerts?device=r2")
+        assert resp.status_code == 200
+        assert resp.json() == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_multivariate_pinned_reference_survives_long_incident() -> None:
     sim = MultiNodeTelemetrySimulator(seed=11)
-    sim.set_scenario("diurnal_burst")
-    for _ in range(30):
+    for _ in range(25):
         sim.step_all()
     gen = sim.devices["r2"]
     mv = MultivariateAnomalyDetector(baseline_window=20)
+    mv.fit_reference(
+        [s.latency_ms for s in gen.samples],
+        [s.loss_pct for s in gen.samples],
+        [s.jitter_ms for s in gen.samples],
+        [s.utilization_pct for s in gen.samples],
+        [s.queue_drops for s in gen.samples],
+    )
+
+    sim.set_scenario("diurnal_burst")
+    for _ in range(30):
+        sim.step_all()
     benign = mv.detect_multivariate(
         [s.latency_ms for s in gen.samples],
         [s.loss_pct for s in gen.samples],
@@ -33,7 +67,7 @@ def test_multivariate_ensemble_rejects_diurnal_and_attributes_spike() -> None:
     assert benign.is_anomaly is False
 
     sim.set_scenario("sudden_spike")
-    for _ in range(3):
+    for _ in range(40):
         sim.step_all()
     spike = mv.detect_multivariate(
         [s.latency_ms for s in gen.samples],
@@ -58,29 +92,49 @@ def test_root_cause_localization_upstream_vs_link() -> None:
     assert "r3" in link_fault.bypass_path
 
 
-def test_live_remediate_fails_closed_without_token_and_enforces_cooldown(monkeypatch) -> None:
+def test_live_remediate_auth_inflight_lock_and_rollback_timeout(monkeypatch) -> None:
     monkeypatch.delenv("REMEDIATE_API_TOKEN", raising=False)
     monkeypatch.delenv("ALLOW_UNAUTHENTICATED_DEV", raising=False)
     client = TestClient(app)
 
-    # Live mutation (dry_run=False) must fail closed 401 when token unset
     denied = client.post("/remediate", json={"symptom": "high_latency", "dry_run": False, "canary": True})
     assert denied.status_code == 401
 
-    # With token configured, first live apply succeeds and second hits 429 cooldown
     monkeypatch.setenv("REMEDIATE_API_TOKEN", "prod-secret")
     api_app._LAST_REMEDIATED_AT.clear()
-    monkeypatch.setattr(
-        api_app.subprocess,
-        "run",
-        lambda cmd, check, capture_output, text, timeout: api_app.subprocess.CompletedProcess(cmd, 0, "ok", ""),
-    )
-    ok = client.post(
+    api_app._IN_FLIGHT_INTENTS.clear()
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_run(cmd, check, capture_output, text, timeout):
+        entered.set()
+        release.wait(timeout=2)
+        return api_app.subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", slow_run)
+    results: list[int] = []
+
+    def first_call() -> None:
+        r = client.post(
+            "/remediate",
+            headers={"X-API-Token": "prod-secret"},
+            json={"symptom": "high_latency", "dry_run": False, "canary": True},
+        )
+        results.append(r.status_code)
+
+    t = threading.Thread(target=first_call)
+    t.start()
+    assert entered.wait(timeout=2)
+    concurrent = client.post(
         "/remediate",
         headers={"X-API-Token": "prod-secret"},
         json={"symptom": "high_latency", "dry_run": False, "canary": True},
     )
-    assert ok.status_code == 200
+    assert concurrent.status_code == 409
+    release.set()
+    t.join(timeout=2)
+    assert results == [200]
 
     cooldown = client.post(
         "/remediate",
@@ -88,6 +142,26 @@ def test_live_remediate_fails_closed_without_token_and_enforces_cooldown(monkeyp
         json={"symptom": "high_latency", "dry_run": False, "canary": True},
     )
     assert cooldown.status_code == 429
+
+    # Rollback timeout during failed live apply must still return original RemediateResult
+    api_app._LAST_REMEDIATED_AT.clear()
+    calls = {"n": 0}
+
+    def fail_then_timeout(cmd, check, capture_output, text, timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return api_app.subprocess.CompletedProcess(cmd, 2, "", "apply err")
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(api_app.subprocess, "run", fail_then_timeout)
+    rb_res = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "high_latency", "dry_run": False, "canary": True},
+    )
+    assert rb_res.status_code == 200
+    assert rb_res.json()["return_code"] == 2
+    assert rb_res.json()["auto_rollback_triggered"] is True
 
 
 def test_workbench_ui_and_scenario_endpoints() -> None:

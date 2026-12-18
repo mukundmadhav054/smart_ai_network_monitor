@@ -41,6 +41,13 @@ class AnomalyDetector:
         self.window = window
         self.z_threshold = z_threshold
         self.iforest_contamination = iforest_contamination
+        self._pinned_ref: np.ndarray | None = None
+
+    def fit_reference(self, values: Iterable[float]) -> None:
+        """Pin a known-healthy univariate reference outside the rolling window."""
+        arr = np.array([v for v in values if np.isfinite(v)], dtype=float)
+        if arr.size >= 5:
+            self._pinned_ref = arr
 
     def detect(self, values: Iterable[float]) -> DetectionResult:
         series = np.array(list(values), dtype=float)
@@ -96,10 +103,12 @@ class AnomalyDetector:
 
         if reference_values is not None and len(reference_values) >= 5:
             ref = np.array([v for v in reference_values if np.isfinite(v)], dtype=float)
+        elif self._pinned_ref is not None and self._pinned_ref.size >= 5:
+            ref = self._pinned_ref
         else:
-            ref = series[: min(baseline_len, series.size - 1)]
-        if ref.size == 0:
-            return DetectionResult(False, None, "insufficient_data", "Empty reference baseline")
+            return DetectionResult(False, None, "insufficient_data", "Healthy reference baseline required")
+        if ref.size < 5:
+            return DetectionResult(False, None, "insufficient_data", "Insufficient finite reference baseline")
 
         med = float(np.median(ref))
         mad = float(np.median(np.abs(ref - med))) * 1.4826

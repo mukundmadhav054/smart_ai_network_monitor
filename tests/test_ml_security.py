@@ -12,7 +12,20 @@ from simulator.telemetry_generator import MultiNodeTelemetrySimulator
 
 def test_page_hinkley_catches_slow_burn_drift_and_rejects_nan() -> None:
     det = AnomalyDetector()
+    healthy_ref = [40.0 + (i % 2) for i in range(20)]
+    plateau = [40.0] * 10 + [120.0] * 20
+
+    # Without an external or pinned healthy reference, must not use evaluated window
+    unreferenced = det.detect_ewma_mad_drift(plateau)
+    assert unreferenced.is_anomaly is False
+    assert unreferenced.method == "insufficient_data"
+
+    # With a known-healthy reference, sustained plateau drift is detected
+    plateau_res = det.detect_ewma_mad_drift(plateau, reference_values=healthy_ref)
+    assert plateau_res.is_anomaly is True
+
     series = [40.0 + (i % 2) for i in range(25)] + [40.0 + k * 7.5 for k in range(1, 16)]
+    det.fit_reference(healthy_ref)
     res = det.detect_ewma_mad_drift(series)
     assert res.is_anomaly is True
     assert res.method == "page_hinkley_drift"
@@ -178,3 +191,101 @@ def test_workbench_ui_and_scenario_endpoints() -> None:
     data = wb.json()
     assert data["scenario"] == "upstream_cascade"
     assert data["root_cause"]["root_cause_node"] == "r1"
+
+
+
+def test_remediate_resource_serialization_timeout_backup_skip_and_rescue(monkeypatch) -> None:
+    monkeypatch.setenv("REMEDIATE_API_TOKEN", "prod-secret")
+    api_app._LAST_REMEDIATED_AT.clear()
+    api_app._IN_FLIGHT_INTENTS.clear()
+    api_app._IN_FLIGHT_RESOURCES.clear()
+    api_app.AUDIT_LOG.clear()
+    client = TestClient(app)
+
+    # 1. Overlapping router resource collision across distinct intents even with force=True
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_first(cmd, check, capture_output, text, timeout):
+        entered.set()
+        release.wait(timeout=2)
+        return api_app.subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", slow_first)
+    done: list[int] = []
+    t = threading.Thread(
+        target=lambda: done.append(
+            client.post(
+                "/remediate",
+                headers={"X-API-Token": "prod-secret"},
+                json={"symptom": "high_latency", "dry_run": False, "canary": True},
+            ).status_code
+        )
+    )
+    t.start()
+    assert entered.wait(timeout=2)
+    colliding = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "packet_loss", "dry_run": False, "canary": True, "force": True},
+    )
+    assert colliding.status_code == 409
+    release.set()
+    t.join(timeout=2)
+    assert done == [200]
+
+    # 2. Live timeout invokes automatic rollback, logs TIMEOUT in AUDIT_LOG, and returns 504
+    api_app._LAST_REMEDIATED_AT.clear()
+    rb_calls = {"n": 0}
+
+    def timeout_then_rollback(cmd, check, capture_output, text, timeout):
+        rb_calls["n"] += 1
+        if rb_calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return api_app.subprocess.CompletedProcess(cmd, 0, "restored", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", timeout_then_rollback)
+    t_res = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "high_latency", "dry_run": False, "canary": True},
+    )
+    assert t_res.status_code == 504
+    assert rb_calls["n"] == 2
+    assert api_app.AUDIT_LOG[0]["status"] == "TIMEOUT"
+    assert api_app.AUDIT_LOG[0]["ok"] is False
+
+    # 3. Backup failure before apply skips automatic rollback
+    backup_calls = {"n": 0}
+
+    def fail_backup(cmd, check, capture_output, text, timeout):
+        backup_calls["n"] += 1
+        return api_app.subprocess.CompletedProcess(cmd, 2, "SAMN_BACKUP_FAILED", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", fail_backup)
+    b_res = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "high_latency", "dry_run": False, "canary": True},
+    )
+    assert b_res.status_code == 200
+    assert backup_calls["n"] == 1
+    assert b_res.json()["auto_rollback_triggered"] is False
+
+    # 4. Playbook rescue restore reports ROLLBACK and does not set cooldown
+    api_app._LAST_REMEDIATED_AT.clear()
+
+    def rescued_run(cmd, check, capture_output, text, timeout):
+        return api_app.subprocess.CompletedProcess(cmd, 0, "SAMN_RESCUE_RESTORED", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", rescued_run)
+    r_res = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "high_latency", "dry_run": False, "canary": True},
+    )
+    assert r_res.status_code == 200
+    assert r_res.json()["auto_rollback_triggered"] is True
+    assert api_app.AUDIT_LOG[0]["status"] == "ROLLBACK"
+    assert api_app.AUDIT_LOG[0]["ok"] is False
+    assert "high_latency" not in api_app._LAST_REMEDIATED_AT

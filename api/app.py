@@ -223,8 +223,14 @@ for _dev, _gen in SIMULATOR.devices.items():
     )
     MV_DETECTORS[_dev] = _mv
 
+LATENCY_REFERENCES: dict[str, list[float]] = {
+    _dev: [s.latency_ms for s in _gen.samples] for _dev, _gen in SIMULATOR.devices.items()
+}
+detector.fit_reference(LATENCY_REFERENCES.get(DEFAULT_DEVICE, []))
+
 REMEDIATE_LOCK = threading.Lock()
 _IN_FLIGHT_INTENTS: set[str] = set()
+_IN_FLIGHT_RESOURCES: set[str] = set()
 _LAST_REMEDIATED_AT: dict[str, float] = {}
 AUDIT_LOG: deque[dict] = deque(maxlen=100)
 
@@ -353,7 +359,8 @@ def alerts(
 
     latency_result = detector.detect(latency_series)
     if not latency_result.is_anomaly and latency_result.method != "invalid_data" and len(latency_series) >= 12:
-        drift_result = detector.detect_ewma_mad_drift(latency_series)
+        ref_vals = LATENCY_REFERENCES.get(device_id) or LATENCY_REFERENCES.get(DEFAULT_DEVICE)
+        drift_result = detector.detect_ewma_mad_drift(latency_series, reference_values=ref_vals)
         if drift_result.is_anomaly:
             latency_result = drift_result
 
@@ -422,13 +429,20 @@ def remediate(
     if not intent_match:
         raise HTTPException(status_code=404, detail="Unknown intent")
 
+    intent = intent_match.definition
+    playbook = _resolve_playbook(intent.get("playbook"))
+    extra_vars = intent.get("vars", {}).copy()
+    _validate_qos_vars(extra_vars)
+    target_scope = DEFAULT_CANARY_LIMIT if request.canary else str(intent.get("targets", "routers"))
+    resource_key = f"{target_scope}/{extra_vars.get('interface', 'eth2')}"
+
     admit_live = not request.dry_run and not request.rollback
     if admit_live:
         with REMEDIATE_LOCK:
-            if intent_match.key in _IN_FLIGHT_INTENTS:
+            if intent_match.key in _IN_FLIGHT_INTENTS or resource_key in _IN_FLIGHT_RESOURCES:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Remediation already in flight for {intent_match.key}",
+                    detail=f"Remediation already in flight for {intent_match.key} ({resource_key})",
                 )
             if not request.force:
                 last_ts = _LAST_REMEDIATED_AT.get(intent_match.key, 0.0)
@@ -438,12 +452,9 @@ def remediate(
                         detail=f"Cooldown circuit breaker active for {intent_match.key}",
                     )
             _IN_FLIGHT_INTENTS.add(intent_match.key)
+            _IN_FLIGHT_RESOURCES.add(resource_key)
 
     try:
-        intent = intent_match.definition
-        playbook = _resolve_playbook(intent.get("playbook"))
-        extra_vars = intent.get("vars", {}).copy()
-        _validate_qos_vars(extra_vars)
         extra_vars.update(
             {
                 "intent": intent_match.key,
@@ -462,6 +473,10 @@ def remediate(
             canary=request.canary,
         )
 
+        timeout_exc: subprocess.TimeoutExpired | None = None
+        result_rc = 124
+        stdout = ""
+        stderr = ""
         try:
             result = subprocess.run(
                 cmd,
@@ -470,18 +485,31 @@ def remediate(
                 text=True,
                 timeout=120,
             )
+            result_rc = result.returncode
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
         except subprocess.TimeoutExpired as exc:
+            timeout_exc = exc
             REMEDIATIONS_TOTAL.labels(status="timeout").inc()
-            raise HTTPException(status_code=504, detail="Remediation timed out") from exc
+            stdout = exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "Remediation timed out")
         finally:
             try:
                 Path(extra_vars_path).unlink(missing_ok=True)
             except OSError:
                 pass
 
+        combined_out = f"{stdout}\n{stderr}"
+        backup_failed_before_apply = ("SAMN_BACKUP_FAILED" in combined_out) or (
+            "Perform backup of running config" in combined_out
+            and "SAMN_BACKUP_OK" not in combined_out
+            and "Render QoS configuration" not in combined_out
+        )
+        rescued = admit_live and timeout_exc is None and result_rc == 0 and ("SAMN_RESCUE_RESTORED" in stdout)
+
         auto_rollback = False
         rollback_note = ""
-        if admit_live and result.returncode != 0:
+        if admit_live and (timeout_exc is not None or result_rc != 0) and not backup_failed_before_apply:
             auto_rollback = True
             rb_vars_path = _serialize_extra_vars({**extra_vars, "rollback": True})
             try:
@@ -495,13 +523,26 @@ def remediate(
             finally:
                 Path(rb_vars_path).unlink(missing_ok=True)
 
-        status = "ok" if result.returncode == 0 else "error"
-        REMEDIATIONS_TOTAL.labels(status=status).inc()
-        if admit_live and result.returncode == 0:
+        applied_ok = timeout_exc is None and result_rc == 0 and not rescued
+        if timeout_exc is None:
+            status = "ok" if applied_ok else ("rollback" if rescued else "error")
+            REMEDIATIONS_TOTAL.labels(status=status).inc()
+        if admit_live and applied_ok:
             with REMEDIATE_LOCK:
                 _LAST_REMEDIATED_AT[intent_match.key] = time.time()
 
-        if auto_rollback:
+        if timeout_exc is not None:
+            if auto_rollback:
+                slo_note = f"Timed out; {rollback_note}"
+            elif backup_failed_before_apply:
+                slo_note = "Timed out; pre-apply backup failed (rollback skipped)"
+            else:
+                slo_note = "Remediation timed out"
+        elif backup_failed_before_apply:
+            slo_note = "Pre-apply backup failed; automatic rollback skipped"
+        elif rescued:
+            slo_note = "Apply failed; playbook rescue restored previous configuration"
+        elif auto_rollback:
             slo_note = rollback_note
         elif request.dry_run:
             slo_note = "Dry-run check-mode only (SLO not measured)"
@@ -510,23 +551,32 @@ def remediate(
         else:
             slo_note = "Config applied (SLO check not run)"
 
+        audit_status = (
+            "TIMEOUT"
+            if timeout_exc is not None
+            else ("ROLLBACK" if (auto_rollback or rescued) else ("SUCCESS" if applied_ok else "FAILED"))
+        )
         AUDIT_LOG.appendleft({
             "ts": time.strftime("%H:%M:%S"),
             "intent": intent_match.key,
             "dry_run": request.dry_run,
             "slo_note": slo_note,
-            "status": "ROLLBACK" if auto_rollback else ("SUCCESS" if result.returncode == 0 else "FAILED"),
-            "ok": result.returncode == 0,
+            "status": audit_status,
+            "ok": applied_ok,
         })
+
+        if timeout_exc is not None:
+            raise HTTPException(status_code=504, detail="Remediation timed out") from timeout_exc
 
         return RemediateResult(
             command=cmd,
-            return_code=result.returncode,
-            stdout=result.stdout[-4000:],
-            stderr=result.stderr[-4000:],
-            auto_rollback_triggered=auto_rollback,
+            return_code=result_rc,
+            stdout=stdout[-4000:],
+            stderr=stderr[-4000:],
+            auto_rollback_triggered=auto_rollback or rescued,
         )
     finally:
         if admit_live:
             with REMEDIATE_LOCK:
                 _IN_FLIGHT_INTENTS.discard(intent_match.key)
+                _IN_FLIGHT_RESOURCES.discard(resource_key)

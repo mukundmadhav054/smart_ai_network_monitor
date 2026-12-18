@@ -38,11 +38,23 @@
   tasks:
     - name: Perform backup of running config (control node)
       when: not rollback
-      ansible.builtin.include_role:
-        name: common
-      vars:
-        common_operation: backup
-        common_backup_dir: "{{ backup_dir }}"
+      block:
+        - name: Capture running config via common role
+          ansible.builtin.include_role:
+            name: common
+          vars:
+            common_operation: backup
+            common_backup_dir: "{{ backup_dir }}"
+
+        - name: Mark backup complete
+          delegate_to: localhost
+          ansible.builtin.debug:
+            msg: "SAMN_BACKUP_OK"
+      rescue:
+        - name: Mark backup failure before apply
+          delegate_to: localhost
+          ansible.builtin.fail:
+            msg: "SAMN_BACKUP_FAILED: pre-apply backup failed"
 
     - name: Render QoS configuration to control host
       when: not rollback
@@ -96,6 +108,12 @@
           vars:
             common_operation: restore
             common_backup_dir: "{{ backup_dir }}"
+
+        - name: Emit rescued restore marker
+          when: not (dry_run | bool)
+          delegate_to: localhost
+          ansible.builtin.debug:
+            msg: "SAMN_RESCUE_RESTORED"
 
         - name: Re-raise error in dry_run mode
           when: dry_run | bool

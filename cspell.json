@@ -79,6 +79,13 @@
     "WSL2",
     "keycheck",
     "fromJSON",
-    "startsWith"
+    "startsWith",
+    "concurrency",
+    "hydrogen",
+    "reasoning",
+    "SAMN",
+    "multivariate",
+    "unreferenced",
+    "colliding"
   ]
 }

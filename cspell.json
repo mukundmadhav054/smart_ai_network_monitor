@@ -76,6 +76,9 @@
     "venv",
     "vtysh",
     "wireframed",
-    "WSL2"
+    "WSL2",
+    "keycheck",
+    "fromJSON",
+    "startsWith"
   ]
 }

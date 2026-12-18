@@ -344,3 +344,11 @@ def test_alerts_no_false_positive_without_source_reference_and_manual_rollback_s
     release.set()
     th.join(timeout=2)
     assert done == [200]
+
+
+
+def test_correlator_ignores_non_positive_severity_entries() -> None:
+    diag = localize_root_cause({"r1": 0.0, "r2": 82.0, "r3": -1.0})
+    assert diag is not None
+    assert diag.root_cause_node == "r2"
+    assert diag.affected_devices == ["r2"]

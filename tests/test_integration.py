@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
-import api.app as api_app
 
+import api.app as api_app
 from api.app import INTENTS_PATH, IntentStore, app, get_metrics_provider
 from simulator.telemetry_generator import TelemetryGenerator
 

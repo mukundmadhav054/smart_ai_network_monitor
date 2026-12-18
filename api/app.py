@@ -223,10 +223,9 @@ for _dev, _gen in SIMULATOR.devices.items():
     )
     MV_DETECTORS[_dev] = _mv
 
-LATENCY_REFERENCES: dict[str, list[float]] = {
-    _dev: [s.latency_ms for s in _gen.samples] for _dev, _gen in SIMULATOR.devices.items()
-}
-detector.fit_reference(LATENCY_REFERENCES.get(DEFAULT_DEVICE, []))
+# Pinned per-(source_id, device) healthy baselines for EWMA-MAD drift checks.
+# Never falls back to the demo simulator baseline for arbitrary Prometheus providers.
+PINNED_ALERT_REFERENCES: dict[tuple[int, str], list[float]] = {}
 
 REMEDIATE_LOCK = threading.Lock()
 _IN_FLIGHT_INTENTS: set[str] = set()
@@ -359,7 +358,12 @@ def alerts(
 
     latency_result = detector.detect(latency_series)
     if not latency_result.is_anomaly and latency_result.method != "invalid_data" and len(latency_series) >= 12:
-        ref_vals = LATENCY_REFERENCES.get(device_id) or LATENCY_REFERENCES.get(DEFAULT_DEVICE)
+        source_ref = getattr(metrics, "healthy_reference", None)
+        ref_vals = (
+            source_ref(LATENCY_METRIC, device_id)
+            if callable(source_ref)
+            else PINNED_ALERT_REFERENCES.get((id(metrics), device_id))
+        )
         drift_result = detector.detect_ewma_mad_drift(latency_series, reference_values=ref_vals)
         if drift_result.is_anomaly:
             latency_result = drift_result
@@ -437,21 +441,23 @@ def remediate(
     resource_key = f"{target_scope}/{extra_vars.get('interface', 'eth2')}"
 
     admit_live = not request.dry_run and not request.rollback
-    if admit_live:
+    serialize_resource = not request.dry_run
+    if serialize_resource:
         with REMEDIATE_LOCK:
-            if intent_match.key in _IN_FLIGHT_INTENTS or resource_key in _IN_FLIGHT_RESOURCES:
+            if resource_key in _IN_FLIGHT_RESOURCES or (admit_live and intent_match.key in _IN_FLIGHT_INTENTS):
                 raise HTTPException(
                     status_code=409,
                     detail=f"Remediation already in flight for {intent_match.key} ({resource_key})",
                 )
-            if not request.force:
+            if admit_live and not request.force:
                 last_ts = _LAST_REMEDIATED_AT.get(intent_match.key, 0.0)
                 if time.time() - last_ts < COOLDOWN_SECONDS:
                     raise HTTPException(
                         status_code=429,
                         detail=f"Cooldown circuit breaker active for {intent_match.key}",
                     )
-            _IN_FLIGHT_INTENTS.add(intent_match.key)
+            if admit_live:
+                _IN_FLIGHT_INTENTS.add(intent_match.key)
             _IN_FLIGHT_RESOURCES.add(resource_key)
 
     try:
@@ -500,10 +506,17 @@ def remediate(
                 pass
 
         combined_out = f"{stdout}\n{stderr}"
-        backup_failed_before_apply = ("SAMN_BACKUP_FAILED" in combined_out) or (
-            "Perform backup of running config" in combined_out
-            and "SAMN_BACKUP_OK" not in combined_out
-            and "Render QoS configuration" not in combined_out
+        apply_phase_reached = (
+            "PLAY [Apply and verify QoS remediation]" in combined_out
+            or "TASK [Render QoS configuration" in combined_out
+            or "TASK [Copy config to remote device]" in combined_out
+        )
+        backup_failed_before_apply = not apply_phase_reached and (
+            ("SAMN_BACKUP_FAILED" in combined_out)
+            or (
+                "Perform backup of running config" in combined_out
+                and "SAMN_BACKUP_OK" not in combined_out
+            )
         )
         rescued = admit_live and timeout_exc is None and result_rc == 0 and ("SAMN_RESCUE_RESTORED" in stdout)
 
@@ -576,7 +589,8 @@ def remediate(
             auto_rollback_triggered=auto_rollback or rescued,
         )
     finally:
-        if admit_live:
+        if serialize_resource:
             with REMEDIATE_LOCK:
-                _IN_FLIGHT_INTENTS.discard(intent_match.key)
+                if admit_live:
+                    _IN_FLIGHT_INTENTS.discard(intent_match.key)
                 _IN_FLIGHT_RESOURCES.discard(resource_key)

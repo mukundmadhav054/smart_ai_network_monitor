@@ -289,3 +289,58 @@ def test_remediate_resource_serialization_timeout_backup_skip_and_rescue(monkeyp
     assert api_app.AUDIT_LOG[0]["status"] == "ROLLBACK"
     assert api_app.AUDIT_LOG[0]["ok"] is False
     assert "high_latency" not in api_app._LAST_REMEDIATED_AT
+
+
+
+def test_alerts_no_false_positive_without_source_reference_and_manual_rollback_serializes(monkeypatch) -> None:
+    class SteadyHighDevice:
+        def series(self, metric: str, device: str, lookback_minutes: int) -> list[float]:
+            if metric == "network_latency_ms":
+                return [120.0] * 30
+            return [0.0] * 30
+
+    app.dependency_overrides[get_metrics_provider] = lambda: SteadyHighDevice()
+    try:
+        client = TestClient(app)
+        resp = client.get("/alerts?device=custom-edge-9")
+        assert resp.status_code == 200
+        assert resp.json() == []
+    finally:
+        app.dependency_overrides.clear()
+
+    # Manual rollback collides 409 with in-flight live apply on same resource
+    monkeypatch.setenv("REMEDIATE_API_TOKEN", "prod-secret")
+    api_app._LAST_REMEDIATED_AT.clear()
+    api_app._IN_FLIGHT_INTENTS.clear()
+    api_app._IN_FLIGHT_RESOURCES.clear()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_apply(cmd, check, capture_output, text, timeout):
+        entered.set()
+        release.wait(timeout=2)
+        return api_app.subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+    monkeypatch.setattr(api_app.subprocess, "run", slow_apply)
+    client = TestClient(app)
+    done: list[int] = []
+    th = threading.Thread(
+        target=lambda: done.append(
+            client.post(
+                "/remediate",
+                headers={"X-API-Token": "prod-secret"},
+                json={"symptom": "high_latency", "dry_run": False, "canary": True},
+            ).status_code
+        )
+    )
+    th.start()
+    assert entered.wait(timeout=2)
+    rb_conflict = client.post(
+        "/remediate",
+        headers={"X-API-Token": "prod-secret"},
+        json={"symptom": "high_latency", "dry_run": False, "canary": True, "rollback": True},
+    )
+    assert rb_conflict.status_code == 409
+    release.set()
+    th.join(timeout=2)
+    assert done == [200]

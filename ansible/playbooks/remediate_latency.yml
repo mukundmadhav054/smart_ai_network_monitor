@@ -1,5 +1,49 @@
 ---
-- name: Remediate high latency via QoS changes
+- name: Pre-apply running-config backup barrier across target routers
+  hosts: routers
+  become: true
+  gather_facts: false
+  any_errors_fatal: true
+
+  vars:
+    rollback: "{{ rollback | default(false) }}"
+    canary: "{{ canary | default(true) }}"
+    backup_dir: "{{ playbook_dir }}/../backups"
+
+  pre_tasks:
+    - name: Determine canary host
+      when: not (rollback | bool)
+      ansible.builtin.set_fact:
+        canary_host: "{{ ansible_play_hosts_all | first }}"
+
+    - name: Skip non-canary hosts when canary enabled
+      when: (not (rollback | bool)) and (canary | bool) and inventory_hostname != canary_host
+      ansible.builtin.meta: end_host
+
+    - name: Ensure local backup directory exists
+      when: not (rollback | bool)
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0755"
+
+  tasks:
+    - name: Perform backup of running config (control node)
+      when: not (rollback | bool)
+      ansible.builtin.include_role:
+        name: common
+      vars:
+        common_operation: backup
+        common_backup_dir: "{{ backup_dir }}"
+
+    - name: Mark backup complete
+      when: not (rollback | bool)
+      delegate_to: localhost
+      ansible.builtin.debug:
+        msg: "SAMN_BACKUP_OK"
+
+- name: Apply and verify QoS remediation
   hosts: routers
   become: true
   gather_facts: false
@@ -21,13 +65,6 @@
       when: canary | bool and inventory_hostname != canary_host
       ansible.builtin.meta: end_host
 
-    - name: Ensure local backup directory exists
-      delegate_to: localhost
-      ansible.builtin.file:
-        path: "{{ backup_dir }}"
-        state: directory
-        mode: "0755"
-
     - name: Ensure local temp directory exists
       delegate_to: localhost
       ansible.builtin.file:
@@ -36,28 +73,8 @@
         mode: "0755"
 
   tasks:
-    - name: Perform backup of running config (control node)
-      when: not rollback
-      block:
-        - name: Capture running config via common role
-          ansible.builtin.include_role:
-            name: common
-          vars:
-            common_operation: backup
-            common_backup_dir: "{{ backup_dir }}"
-
-        - name: Mark backup complete
-          delegate_to: localhost
-          ansible.builtin.debug:
-            msg: "SAMN_BACKUP_OK"
-      rescue:
-        - name: Mark backup failure before apply
-          delegate_to: localhost
-          ansible.builtin.fail:
-            msg: "SAMN_BACKUP_FAILED: pre-apply backup failed"
-
     - name: Render QoS configuration to control host
-      when: not rollback
+      when: not (rollback | bool)
       delegate_to: localhost
       ansible.builtin.template:
         src: "{{ qos_template }}"
@@ -65,7 +82,7 @@
         mode: "0644"
 
     - name: Push QoS config and apply (supports dry_run via check_mode)
-      when: not rollback
+      when: not (rollback | bool)
       block:
         - name: Copy config to remote device
           ansible.builtin.copy:
@@ -121,12 +138,12 @@
             msg: "Dry run failed - review logged error above"
 
     - name: Canary verification step (local note)
-      when: canary and not rollback
+      when: canary and not (rollback | bool)
       ansible.builtin.debug:
         msg: "Canary applied on {{ inventory_hostname }} (dry_run={{ dry_run }}, canary={{ canary }})"
 
     - name: Trigger restore from backup when rollback requested
-      when: rollback
+      when: rollback | bool
       ansible.builtin.include_role:
         name: common
       vars:
@@ -136,16 +153,5 @@
   post_tasks:
     - name: Record remediation run metadata
       delegate_to: localhost
-      ansible.builtin.copy:
-        dest: "{{ backup_dir }}/last_run_{{ inventory_hostname }}.txt"
-        mode: "0644"
-        content: |
-          host: {{ inventory_hostname }}
-          dry_run: {{ dry_run }}
-          canary: {{ canary }}
-          rollback: {{ rollback }}
-
-# Notes:
-# - This playbook uses a small, vendor-agnostic example to push a QoS file and use vtysh to source it.
-# - For vendor devices, replace the copy+command with the appropriate connection/module (nxos_config, iosxr_config, etc.)
-# - Run in dry run: ansible-playbook -i ansible/inventory/hosts.yml ansible/playbooks/remediate_latency.yml -e "dry_run=true"
+      ansible.builtin.debug:
+        msg: "Remediation playbook finished (intent={{ intent | default('unknown') }}, rollback={{ rollback }})"
